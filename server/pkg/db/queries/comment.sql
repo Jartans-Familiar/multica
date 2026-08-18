@@ -435,6 +435,33 @@ SELECT ti.id, ti.workspace_id, sqlc.arg(author_type), sqlc.arg(author_id), sqlc.
 FROM touched_issue ti
 RETURNING *;
 
+-- name: GetRecentDuplicateComment :one
+-- The comment an incoming create would be a byte-identical repeat of, if one
+-- landed recently. Powers the replay guard in CreateComment: a POST retried
+-- after its response was lost must return the comment that already exists
+-- instead of inserting a second copy of it.
+--
+-- "Same logical write" is the whole tuple a caller controls: issue, author,
+-- thread position, type and exact content. parent_id uses IS NOT DISTINCT FROM
+-- so a top-level comment (NULL parent) matches another top-level comment —
+-- plain `=` is NULL there and would leave every new-thread post unguarded,
+-- which is exactly the shape of the duplicates that prompted this.
+--
+-- @created_after is the window, owned by the caller. The scan is bounded by
+-- idx_comment_issue_keyset (issue_id, created_at DESC, id DESC), so it reads
+-- only the issue's comments inside that window regardless of thread length.
+SELECT * FROM comment
+WHERE issue_id = @issue_id
+  AND workspace_id = @workspace_id
+  AND author_type = @author_type
+  AND author_id = @author_id
+  AND type = @type
+  AND parent_id IS NOT DISTINCT FROM sqlc.narg(parent_id)
+  AND content = @content
+  AND created_at >= @created_after
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
 -- name: UpdateComment :one
 UPDATE comment SET
     content = $2,

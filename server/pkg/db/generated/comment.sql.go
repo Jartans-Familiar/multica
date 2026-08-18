@@ -350,6 +350,77 @@ func (q *Queries) GetLatestMemberCommentForIssueSince(ctx context.Context, arg G
 	return i, err
 }
 
+const getRecentDuplicateComment = `-- name: GetRecentDuplicateComment :one
+SELECT id, issue_id, author_type, author_id, content, type, created_at, updated_at, parent_id, workspace_id, resolved_at, resolved_by_type, resolved_by_id, source_task_id, quick_action_id FROM comment
+WHERE issue_id = $1
+  AND workspace_id = $2
+  AND author_type = $3
+  AND author_id = $4
+  AND type = $5
+  AND parent_id IS NOT DISTINCT FROM $6
+  AND content = $7
+  AND created_at >= $8
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+type GetRecentDuplicateCommentParams struct {
+	IssueID      pgtype.UUID        `json:"issue_id"`
+	WorkspaceID  pgtype.UUID        `json:"workspace_id"`
+	AuthorType   string             `json:"author_type"`
+	AuthorID     pgtype.UUID        `json:"author_id"`
+	Type         string             `json:"type"`
+	ParentID     pgtype.UUID        `json:"parent_id"`
+	Content      string             `json:"content"`
+	CreatedAfter pgtype.Timestamptz `json:"created_after"`
+}
+
+// The comment an incoming create would be a byte-identical repeat of, if one
+// landed recently. Powers the replay guard in CreateComment: a POST retried
+// after its response was lost must return the comment that already exists
+// instead of inserting a second copy of it.
+//
+// "Same logical write" is the whole tuple a caller controls: issue, author,
+// thread position, type and exact content. parent_id uses IS NOT DISTINCT FROM
+// so a top-level comment (NULL parent) matches another top-level comment —
+// plain `=` is NULL there and would leave every new-thread post unguarded,
+// which is exactly the shape of the duplicates that prompted this.
+//
+// @created_after is the window, owned by the caller. The scan is bounded by
+// idx_comment_issue_keyset (issue_id, created_at DESC, id DESC), so it reads
+// only the issue's comments inside that window regardless of thread length.
+func (q *Queries) GetRecentDuplicateComment(ctx context.Context, arg GetRecentDuplicateCommentParams) (Comment, error) {
+	row := q.db.QueryRow(ctx, getRecentDuplicateComment,
+		arg.IssueID,
+		arg.WorkspaceID,
+		arg.AuthorType,
+		arg.AuthorID,
+		arg.Type,
+		arg.ParentID,
+		arg.Content,
+		arg.CreatedAfter,
+	)
+	var i Comment
+	err := row.Scan(
+		&i.ID,
+		&i.IssueID,
+		&i.AuthorType,
+		&i.AuthorID,
+		&i.Content,
+		&i.Type,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ParentID,
+		&i.WorkspaceID,
+		&i.ResolvedAt,
+		&i.ResolvedByType,
+		&i.ResolvedByID,
+		&i.SourceTaskID,
+		&i.QuickActionID,
+	)
+	return i, err
+}
+
 const getThreadRoot = `-- name: GetThreadRoot :one
 WITH RECURSIVE root_of AS (
     SELECT c.id, c.parent_id

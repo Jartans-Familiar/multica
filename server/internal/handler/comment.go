@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/logger"
 	"github.com/multica-ai/multica/server/internal/service"
@@ -1841,6 +1842,45 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A retried POST must not leave a second copy of a comment that already
+	// landed. The CLI issues exactly one HTTP attempt per invocation, but a 5xx
+	// or a dropped connection reaches the caller as "temporarily unavailable
+	// ... Please try again later" (internal/cli/errors.go), and an agent
+	// driving the CLI reissues the identical `comment add`. When the original
+	// request had already committed, that produces a byte-identical duplicate
+	// — and, where the body @mentions an agent, a second paid agent run off a
+	// comment nobody meant to post twice. Same shape as GH #5388, where a
+	// NUL-byte 500 made the CLI "retry forever": #5391 removed one cause of the
+	// 500 and left the endpoint itself unguarded against every other cause.
+	// The existing enqueue coalescing does not cover this: it folds a second
+	// trigger only while the first task is still queued, and a duplicate that
+	// arrives after the first run was claimed starts a second run.
+	//
+	// The guard is server-side rather than a client-supplied Idempotency-Key on
+	// purpose: the retry is a FRESH PROCESS, so a key minted per invocation
+	// differs on the retry and would dedupe nothing. Nothing in the request
+	// distinguishes a retry from a deliberate repeat, so the guard is scoped to
+	// where a byte-identical repeat is always the former — see
+	// isRetryDedupedAuthor.
+	if isRetryDedupedAuthor(authorType) {
+		if existing, found := h.recentDuplicateComment(r, issue, authorType, authorID, parentID, req.Type, req.Content); found {
+			// Deliberately short-circuits the insert, the realtime publish AND
+			// the trigger enqueue: re-running those is the damage, not the extra
+			// row. Attachments the retry uploaded stay unlinked — the response
+			// carries the ones the original comment already has, and a second
+			// copy of the same file on one comment would be its own bug.
+			grouped := h.groupAttachments(r, []pgtype.UUID{existing.ID})
+			slog.Info("duplicate comment suppressed", append(logger.RequestAttrs(r),
+				"comment_id", uuidToString(existing.ID),
+				"issue_id", issueID,
+				"window", duplicateCommentWindow.String(),
+			)...)
+			w.Header().Set(idempotentReplayedHeader, "true")
+			writeJSON(w, http.StatusOK, commentToResponse(existing, nil, grouped[uuidToString(existing.ID)]))
+			return
+		}
+	}
+
 	// NOTE: Comment content is stored as Markdown source. XSS is handled at the
 	// rendering layer (rehype-sanitize) and at the editor layer
 	// (@tiptap/markdown with html:false). Running an HTML sanitizer here would
@@ -1915,6 +1955,68 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	resp.TriggerOutcomes = h.triggerTasksForComment(r.Context(), issue, comment, parentComment, authorType, authorID, originatorUserID, delegationAuthority, suppressAgentIDs)
 
 	writeJSON(w, http.StatusCreated, resp)
+}
+
+// duplicateCommentWindow bounds how long after a comment lands an identical
+// re-post is read as a retry of it rather than as a new comment. It has to
+// cover the CLI's 30s transport timeout plus the caller's turnaround before it
+// re-issues the command; two minutes leaves margin for both. Widening it starts
+// swallowing intentional repeats of the same text in the same thread, so this
+// stays in "obviously a retry" territory instead of being generous.
+const duplicateCommentWindow = 2 * time.Minute
+
+// isRetryDedupedAuthor limits the replay guard to machine-written comments.
+//
+// A retry and a deliberate repeat are indistinguishable in the request, so the
+// guard can only be applied where a byte-identical repeat inside the window is
+// always the former. That holds for an agent: it posts one comment per run, and
+// a second copy is the retry loop, whose cost is another paid run. It does not
+// hold for a person — re-posting the same @mention to re-trigger an agent after
+// fixing what blocked it is a real workflow, and swallowing it would trade this
+// bug for a worse one. A member's duplicate is also visible and deletable in the
+// UI, where an agent's is neither.
+func isRetryDedupedAuthor(authorType string) bool {
+	return authorType == "agent"
+}
+
+// idempotentReplayedHeader tells a client its create was answered from an
+// existing comment instead of inserting one, so a caller that cares can tell a
+// suppressed retry apart from a fresh 201. Named after the equivalent header on
+// Stripe's idempotent writes.
+const idempotentReplayedHeader = "Idempotent-Replayed"
+
+// recentDuplicateComment returns the comment an incoming create would be a
+// byte-identical repeat of, when one landed inside duplicateCommentWindow.
+//
+// A lookup failure is not fatal. The guard exists for a client that already
+// misbehaved; a database hiccup here falls through to the normal insert, which
+// is the pre-existing behavior, rather than failing a comment that is perfectly
+// valid.
+func (h *Handler) recentDuplicateComment(r *http.Request, issue db.Issue, authorType, authorID string, parentID pgtype.UUID, commentType, content string) (db.Comment, bool) {
+	authorUUID := parseUUID(authorID)
+	if !authorUUID.Valid {
+		return db.Comment{}, false
+	}
+	existing, err := h.Queries.GetRecentDuplicateComment(r.Context(), db.GetRecentDuplicateCommentParams{
+		IssueID:      issue.ID,
+		WorkspaceID:  issue.WorkspaceID,
+		AuthorType:   authorType,
+		AuthorID:     authorUUID,
+		Type:         commentType,
+		ParentID:     parentID,
+		Content:      content,
+		CreatedAfter: pgtype.Timestamptz{Time: time.Now().Add(-duplicateCommentWindow), Valid: true},
+	})
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Warn("duplicate comment lookup failed", append(logger.RequestAttrs(r),
+				"error", err,
+				"issue_id", uuidToString(issue.ID),
+			)...)
+		}
+		return db.Comment{}, false
+	}
+	return existing, true
 }
 
 // clientAuthorableCommentTypes is what POST /comments accepts. `status_change`
